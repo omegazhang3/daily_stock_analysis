@@ -1,0 +1,164 @@
+name: 补发分析报告邮件
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '需要补发报告的 Workflow Run ID（例如 52203277111）'
+        required: true
+        type: string
+      report_type:
+        description: '补发报告类型'
+        required: true
+        default: 'stock'
+        type: choice
+        options:
+          - stock   # 仅补发个股决策报告
+          - market  # 仅补发大盘复盘报告
+          - both    # 同时补发两份报告
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 设置 Python 环境
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: 安装轻量化邮件渲染依赖
+        run: pip install --quiet markdown2
+
+      - name: 下载历史运行生成的报告附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p downloaded_artifact
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" --dir downloaded_artifact
+          find downloaded_artifact -maxdepth 4 -type f
+
+      - name: 重新发送邮件（内置重试）
+        env:
+          EMAIL_SENDER: ${{ vars.EMAIL_SENDER || secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ vars.EMAIL_RECEIVERS || secrets.EMAIL_RECEIVERS }}
+          EMAIL_SENDER_NAME: ${{ vars.EMAIL_SENDER_NAME || secrets.EMAIL_SENDER_NAME || 'daily_stock_analysis股票分析助手' }}
+          REPORT_TYPE_INPUT: ${{ inputs.report_type }}
+        run: |
+          python - <<'EOF'
+          import glob
+          import os
+          import re
+          import smtplib
+          import sys
+          import time
+          from datetime import datetime
+          from email.header import Header
+          from email.mime.multipart import MIMEMultipart
+          from email.mime.text import MIMEText
+          from email.utils import formataddr
+
+          from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
+
+          SMTP_CONFIGS = {
+              "qq.com": {"server": "smtp.qq.com", "port": 465, "ssl": True},
+              "foxmail.com": {"server": "smtp.qq.com", "port": 465, "ssl": True},
+              "163.com": {"server": "smtp.163.com", "port": 465, "ssl": True},
+              "126.com": {"server": "smtp.126.com", "port": 465, "ssl": True},
+              "gmail.com": {"server": "smtp.gmail.com", "port": 587, "ssl": False},
+              "outlook.com": {"server": "smtp-mail.outlook.com", "port": 587, "ssl": False},
+              "hotmail.com": {"server": "smtp-mail.outlook.com", "port": 587, "ssl": False},
+              "live.com": {"server": "smtp-mail.outlook.com", "port": 587, "ssl": False},
+          }
+
+          sender = (os.getenv("EMAIL_SENDER") or "").strip()
+          password = (os.getenv("EMAIL_PASSWORD") or "").strip()
+          receivers_raw = (os.getenv("EMAIL_RECEIVERS") or "").strip()
+          sender_name = (os.getenv("EMAIL_SENDER_NAME") or "daily_stock_analysis股票分析助手").strip()
+          report_type = (os.getenv("REPORT_TYPE_INPUT") or "stock").strip()
+
+          if not sender or not password:
+              print("ERROR: EMAIL_SENDER or EMAIL_PASSWORD is missing", file=sys.stderr)
+              sys.exit(1)
+
+          receivers = [r.strip() for r in receivers_raw.split(",") if r.strip()] if receivers_raw else [sender]
+          domain = sender.split("@")[-1].lower()
+          cfg = SMTP_CONFIGS.get(domain, {"server": f"smtp.{domain}", "port": 465, "ssl": True})
+
+          files_to_send = []
+          if report_type in ("stock", "both"):
+              stock_files = sorted(glob.glob("downloaded_artifact/**/report_*.md", recursive=True))
+              for path in stock_files:
+                  m = re.search(r"report_(\d{4})(\d{2})(\d{2})\.md$", path)
+                  date_label = f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else datetime.now().strftime("%Y-%m-%d")
+                  files_to_send.append((path, f"📈 股票智能分析报告 - {date_label}（补发）"))
+          if report_type in ("market", "both"):
+              market_files = sorted(glob.glob("downloaded_artifact/**/market_review_*.md", recursive=True))
+              for path in market_files:
+                  m = re.search(r"market_review_(\d{4})(\d{2})(\d{2})\.md$", path)
+                  date_label = f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else datetime.now().strftime("%Y-%m-%d")
+                  files_to_send.append((path, f"🎯 大盘复盘报告 - {date_label}（补发）"))
+
+          if not files_to_send:
+              print(f"ERROR: No matching report files found for report_type={report_type}", file=sys.stderr)
+              sys.exit(1)
+
+          def send_with_retry(md_path: str, subject: str, max_attempts: int = 3) -> None:
+              with open(md_path, "r", encoding="utf-8") as f:
+                  raw_md = f.read()
+              sanitized = strip_hidden_markdown_metadata(raw_md).strip()
+              html_doc = markdown_to_html_document(sanitized)
+
+              msg = MIMEMultipart("alternative")
+              msg["Subject"] = Header(subject, "utf-8")
+              msg["From"] = formataddr((str(Header(sender_name, "utf-8")), sender))
+              msg["To"] = ", ".join(receivers)
+              msg.attach(MIMEText(sanitized, "plain", "utf-8"))
+              msg.attach(MIMEText(html_doc, "html", "utf-8"))
+
+              last_err = None
+              for attempt in range(1, max_attempts + 1):
+                  server = None
+                  try:
+                      print(f"[{attempt}/{max_attempts}] Connecting to {cfg['server']}:{cfg['port']} to send {os.path.basename(md_path)} ({len(sanitized)} chars)...")
+                      if cfg["ssl"]:
+                          server = smtplib.SMTP_SSL(cfg["server"], cfg["port"], timeout=30)
+                      else:
+                          server = smtplib.SMTP(cfg["server"], cfg["port"], timeout=30)
+                          server.starttls()
+                      server.login(sender, password)
+                      server.send_message(msg)
+                      print(f"SUCCESS: Sent {os.path.basename(md_path)} on attempt {attempt}")
+                      return
+                  except smtplib.SMTPResponseException as exc:
+                      last_err = f"SMTP {exc.smtp_code}: {exc.smtp_error}"
+                      print(f"WARN: attempt {attempt} failed: {last_err}", file=sys.stderr)
+                  except Exception as exc:
+                      last_err = str(exc)
+                      print(f"WARN: attempt {attempt} failed: {last_err}", file=sys.stderr)
+                  finally:
+                      if server is not None:
+                          try:
+                              server.quit()
+                          except Exception:
+                              try:
+                                  server.close()
+                              except Exception:
+                                  pass
+                  if attempt < max_attempts:
+                      time.sleep(10 * attempt)
+
+              print(f"ERROR: Failed to send {md_path} after {max_attempts} attempts. Last error: {last_err}", file=sys.stderr)
+              sys.exit(1)
+
+          for path, subj in files_to_send:
+              send_with_retry(path, subj)
+          EOF
